@@ -102,12 +102,36 @@ class KeyRate(BaseModel):
         return text
 
 
+class Inflation(BaseModel):
+    """Latest measured CPI fact recorded by the user. Not a forecast."""
+
+    measured_on: str | None = None
+    percent: float | None = None
+    source: str | None = None
+
+    @field_validator("measured_on", "source", mode="before")
+    @classmethod
+    def blank_text(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    @field_validator("percent", mode="before")
+    @classmethod
+    def blank_number(cls, value: object) -> object:
+        if value is None or value == "":
+            return None
+        return value
+
+
 class Portfolio(BaseModel):
     currency: str = "RUB"
     cash: float = Field(default=0.0, ge=0)
     positions: list[Position] = Field(default_factory=list)
     allocation: Allocation | None = None
     key_rate: KeyRate | None = None
+    inflation: Inflation | None = None
 
     @field_validator("currency")
     @classmethod
@@ -142,6 +166,13 @@ class Quote(BaseModel):
     list_level: int | None = None
     trading_status: str | None = None
     update_time: str | None = None
+    face_value: float | None = None
+    price_pct: float | None = None
+    yield_pct: float | None = None
+    duration_days: int | None = None
+    mat_date: str | None = None
+    coupon_percent: float | None = None
+    accrued_int: float | None = None
     return_1w_pct: float | None = None
     return_1m_pct: float | None = None
     return_3m_pct: float | None = None
@@ -189,6 +220,14 @@ class PositionSnapshot(BaseModel):
     high_52w: float | None = None
     low_52w: float | None = None
     range_52w_pos_pct: float | None = None
+    face_value: float | None = None
+    price_pct: float | None = None
+    yield_pct: float | None = None
+    real_yield_pct: float | None = None
+    duration_days: int | None = None
+    mat_date: str | None = None
+    coupon_percent: float | None = None
+    accrued_int: float | None = None
     class_name: str | None = None
     weight_in_class: float | None = None
 
@@ -224,3 +263,4 @@ class PortfolioSnapshot(BaseModel):
     unmapped: list[ReferenceSnapshot] = Field(default_factory=list)
     missing_quotes: list[str] = Field(default_factory=list)
     key_rate: KeyRate | None = None
+    inflation: Inflation | None = None

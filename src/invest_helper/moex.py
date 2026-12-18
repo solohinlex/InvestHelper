@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ssl
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -13,6 +16,8 @@ MOEX_ISS_BASE = "https://iss.moex.com/iss"
 PREFERRED_BOARDS = ("TQBR", "TQTF", "TQOB", "TQCB", "TQPI", "SPEQ")
 BOND_BOARDS = {"TQOB", "TQCB", "TQIR"}
 CANDLE_LOOKBACK_DAYS = 370
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRY_ATTEMPTS = 3
 
 
 class MoexError(RuntimeError):
@@ -20,7 +25,7 @@ class MoexError(RuntimeError):
 
 
 class MoexClient:
-    def __init__(self, timeout: float = 30.0) -> None:
+    def __init__(self, timeout: float = 30.0, ca_bundle: str | None = None) -> None:
         self._timeout = timeout
         self._client = httpx.Client(
             base_url=MOEX_ISS_BASE,
@@ -33,6 +38,7 @@ class MoexClient:
                 "Accept": "application/json",
             },
             follow_redirects=True,
+            verify=_ssl_context(ca_bundle),
         )
 
     def close(self) -> None:
@@ -45,17 +51,37 @@ class MoexClient:
         self.close()
 
     def fetch_quotes(self, positions: list[Position]) -> tuple[dict[str, Quote], list[str]]:
-        quotes: dict[str, Quote] = {}
-        missing: list[str] = []
-        for position in positions:
-            try:
-                quote = self.fetch_quote(position.ticker, position.board)
-            except MoexError:
-                missing.append(position.ticker)
-                continue
-            self._apply_candle_stats(quote)
-            quotes[position.ticker] = quote
+        if not positions:
+            return {}, []
+
+        workers = min(8, len(positions))
+        fetched: dict[str, Quote] = {}
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(self._fetch_quote_with_stats, position): position
+                for position in positions
+            }
+            for future in as_completed(futures):
+                position = futures[future]
+                try:
+                    fetched[position.ticker] = future.result()
+                except MoexError:
+                    continue
+
+        quotes = {
+            position.ticker: fetched[position.ticker]
+            for position in positions
+            if position.ticker in fetched
+        }
+        missing = [
+            position.ticker for position in positions if position.ticker not in fetched
+        ]
         return quotes, missing
+
+    def _fetch_quote_with_stats(self, position: Position) -> Quote:
+        quote = self.fetch_quote(position.ticker, position.board)
+        self._apply_candle_stats(quote)
+        return quote
 
     def fetch_quote(self, ticker: str, board: str | None = None) -> Quote:
         ticker = ticker.upper()
@@ -113,44 +139,79 @@ class MoexClient:
         return ordered
 
     def _quote_on_board(self, ticker: str, board: str) -> Quote | None:
-        payload = self._get_json(
-            f"/engines/stock/markets/shares/boards/{board}/securities/{ticker}.json",
-            params={"iss.meta": "off", "iss.only": "securities,marketdata"},
-        )
+        market_name = ""
+        market_row: dict[str, Any] | None = None
+        security_row: dict[str, Any] | None = None
+        markets = ("bonds", "shares") if board in BOND_BOARDS else ("shares", "bonds")
+        for candidate in markets:
+            payload = self._get_json(
+                f"/engines/stock/markets/{candidate}/boards/{board}"
+                f"/securities/{ticker}.json",
+                params={"iss.meta": "off", "iss.only": "securities,marketdata"},
+            )
+            market_row = self._first_row(payload, "marketdata")
+            security_row = self._first_row(payload, "securities")
+            if market_row is not None or security_row is not None:
+                market_name = candidate
+                break
 
-        market = self._first_row(payload, "marketdata")
-        security = self._first_row(payload, "securities")
-        if market is None and security is None:
-            if board in BOND_BOARDS:
-                payload = self._get_json(
-                    f"/engines/stock/markets/bonds/boards/{board}/securities/{ticker}.json",
-                    params={"iss.meta": "off", "iss.only": "securities,marketdata"},
-                )
-                market = self._first_row(payload, "marketdata")
-                security = self._first_row(payload, "securities")
-
-        if market is None and security is None:
+        if market_row is None and security_row is None:
             return None
 
-        last_price = self._pick_float(
-            market, ("LAST", "LCURRENTPRICE", "MARKETPRICE"), positive=True
+        is_bond = market_name == "bonds" or board in BOND_BOARDS
+        face_value: float | None = None
+        price_factor = 1.0
+        price_pct: float | None = None
+        yield_pct: float | None = None
+        duration_days: int | None = None
+        mat_date: str | None = None
+        coupon_percent: float | None = None
+        accrued_int: float | None = None
+        if is_bond:
+            face_value = self._pick_float(security_row, ("FACEVALUE",), positive=True)
+            if face_value is None:
+                return None
+            face_unit = self._pick_str(security_row, ("FACEUNIT",))
+            if face_unit and face_unit.upper() not in {"SUR", "RUB", "RUR"}:
+                return None
+            price_factor = face_value / 100.0
+
+            yield_pct = self._pick_float(
+                market_row,
+                ("YIELD", "YIELDATPREVWAPRICE", "YIELDATWAPRICE", "CLOSEYIELD"),
+                positive=True,
+            )
+            duration_days = self._pick_int(market_row, ("DURATION",))
+            mat_date = self._pick_str(security_row, ("MATDATE",))
+            coupon_percent = self._pick_float(security_row, ("COUPONPERCENT",))
+            accrued_int = self._pick_float(security_row, ("ACCRUEDINT",))
+
+        last_raw = self._pick_float(
+            market_row, ("LAST", "LCURRENTPRICE", "MARKETPRICE"), positive=True
         )
         # Previous session close — not today's LCLOSEPRICE (legal close of this day).
-        prev_price = self._pick_float(security, ("PREVPRICE", "PREVWAPRICE"), positive=True)
-        if prev_price is None:
-            prev_price = self._pick_float(market, ("PREVPRICE",), positive=True)
+        prev_raw = self._pick_float(
+            security_row, ("PREVPRICE", "PREVWAPRICE"), positive=True
+        )
+        if prev_raw is None:
+            prev_raw = self._pick_float(market_row, ("PREVPRICE",), positive=True)
 
-        if last_price is None:
-            last_price = prev_price
-        if last_price is None:
-            last_price = self._pick_float(
-                security, ("PREVPRICE", "PREVWAPRICE", "ISSUEPRICE"), positive=True
+        if last_raw is None:
+            last_raw = prev_raw
+        if last_raw is None:
+            last_raw = self._pick_float(
+                security_row, ("PREVPRICE", "PREVWAPRICE", "ISSUEPRICE"), positive=True
             )
 
-        if last_price is None or last_price <= 0:
+        if last_raw is None or last_raw <= 0:
             return None
 
-        day_change = self._pick_float(market, ("LASTTOPREVPRICE",))
+        last_price = last_raw * price_factor
+        prev_price = prev_raw * price_factor if prev_raw is not None else None
+        if is_bond:
+            price_pct = last_raw
+
+        day_change = self._pick_float(market_row, ("LASTTOPREVPRICE",))
         if day_change is None and prev_price:
             day_change = (last_price / prev_price - 1.0) * 100.0
 
@@ -159,24 +220,45 @@ class MoexClient:
             board=board,
             last_price=float(last_price),
             prev_price=float(prev_price) if prev_price is not None else None,
-            short_name=self._pick_str(security, ("SHORTNAME",)),
-            sec_name=self._pick_str(security, ("SECNAME",)),
-            isin=self._pick_str(security, ("ISIN",)),
-            open_price=self._pick_float(market, ("OPEN",), positive=True),
-            high_price=self._pick_float(market, ("HIGH",), positive=True),
-            low_price=self._pick_float(market, ("LOW",), positive=True),
+            short_name=self._pick_str(security_row, ("SHORTNAME",)),
+            sec_name=self._pick_str(security_row, ("SECNAME",)),
+            isin=self._pick_str(security_row, ("ISIN",)),
+            open_price=self._scaled(
+                self._pick_float(market_row, ("OPEN",), positive=True), price_factor
+            ),
+            high_price=self._scaled(
+                self._pick_float(market_row, ("HIGH",), positive=True), price_factor
+            ),
+            low_price=self._scaled(
+                self._pick_float(market_row, ("LOW",), positive=True), price_factor
+            ),
             day_change_pct=day_change,
-            volume_today=self._pick_float(market, ("VOLTODAY",)),
-            value_today=self._pick_float(market, ("VALTODAY", "VALTODAY_RUR")),
-            num_trades=self._pick_int(market, ("NUMTRADES",)),
-            bid=self._pick_float(market, ("BID",), positive=True),
-            offer=self._pick_float(market, ("OFFER",), positive=True),
-            spread=self._pick_float(market, ("SPREAD",)),
-            market_cap=self._pick_float(market, ("ISSUECAPITALIZATION",), positive=True),
-            lot_size=self._pick_float(security, ("LOTSIZE",), positive=True),
-            list_level=self._pick_int(security, ("LISTLEVEL",)),
-            trading_status=self._pick_str(market, ("TRADINGSTATUS",)),
-            update_time=self._pick_str(market, ("UPDATETIME", "TIME", "SYSTIME")),
+            volume_today=self._pick_float(market_row, ("VOLTODAY",)),
+            value_today=self._pick_float(market_row, ("VALTODAY", "VALTODAY_RUR")),
+            num_trades=self._pick_int(market_row, ("NUMTRADES",)),
+            bid=self._scaled(
+                self._pick_float(market_row, ("BID",), positive=True), price_factor
+            ),
+            offer=self._scaled(
+                self._pick_float(market_row, ("OFFER",), positive=True), price_factor
+            ),
+            spread=self._scaled(
+                self._pick_float(market_row, ("SPREAD",)), price_factor
+            ),
+            market_cap=self._pick_float(
+                market_row, ("ISSUECAPITALIZATION",), positive=True
+            ),
+            lot_size=self._pick_float(security_row, ("LOTSIZE",), positive=True),
+            list_level=self._pick_int(security_row, ("LISTLEVEL",)),
+            trading_status=self._pick_str(market_row, ("TRADINGSTATUS",)),
+            update_time=self._pick_str(market_row, ("UPDATETIME", "TIME", "SYSTIME")),
+            face_value=face_value,
+            price_pct=price_pct,
+            yield_pct=yield_pct,
+            duration_days=duration_days,
+            mat_date=mat_date,
+            coupon_percent=coupon_percent,
+            accrued_int=accrued_int,
         )
 
     def _apply_candle_stats(self, quote: Quote) -> None:
@@ -184,7 +266,8 @@ class MoexClient:
             rows = self._fetch_candles(quote.ticker, quote.board)
         except Exception:  # noqa: BLE001 — candles are optional enrichment
             return
-        stats = _stats_from_candles(rows)
+        price_factor = (quote.face_value / 100.0) if quote.face_value else 1.0
+        stats = _stats_from_candles(rows, price_factor=price_factor)
         if stats is None:
             return
         quote.return_1w_pct = stats["return_1w_pct"]
@@ -217,12 +300,37 @@ class MoexClient:
         return []
 
     def _get_json(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
-        response = self._client.get(path, params=params)
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict):
-            raise MoexError(f"Unexpected MOEX response for {path}")
-        return data
+        last_error: Exception | None = None
+        for attempt in range(RETRY_ATTEMPTS):
+            try:
+                response = self._client.get(path, params=params)
+            except httpx.TransportError as exc:
+                last_error = exc
+                if attempt < RETRY_ATTEMPTS - 1:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise MoexError(f"MOEX ISS недоступен: {exc}") from exc
+
+            if response.status_code in RETRY_STATUSES and attempt < RETRY_ATTEMPTS - 1:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise MoexError(
+                    f"MOEX ISS вернул HTTP {response.status_code} для {path}"
+                ) from exc
+
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise MoexError(f"MOEX ISS вернул не JSON для {path}") from exc
+            if not isinstance(data, dict):
+                raise MoexError(f"Unexpected MOEX response for {path}")
+            return data
+
+        raise MoexError(f"MOEX ISS недоступен: {last_error}")
 
     @staticmethod
     def _table_rows(payload: dict[str, Any], table: str) -> list[dict[str, Any]]:
@@ -299,8 +407,8 @@ class MoexClient:
         return None
 
     @staticmethod
-    def _pick_price(row: dict[str, Any] | None, keys: tuple[str, ...]) -> float | None:
-        return MoexClient._pick_float(row, keys, positive=True)
+    def _scaled(value: float | None, factor: float) -> float | None:
+        return value * factor if value is not None else None
 
 
 def _parse_candle_begin(value: Any) -> date | None:
@@ -318,7 +426,11 @@ def _parse_candle_begin(value: Any) -> date | None:
             return None
 
 
-def _stats_from_candles(rows: list[dict[str, Any]]) -> dict[str, float | None] | None:
+def _stats_from_candles(
+    rows: list[dict[str, Any]],
+    *,
+    price_factor: float = 1.0,
+) -> dict[str, float | None] | None:
     points: list[tuple[date, float, float, float]] = []
     for row in rows:
         begin = _parse_candle_begin(row.get("begin") or row.get("BEGIN"))
@@ -327,7 +439,14 @@ def _stats_from_candles(rows: list[dict[str, Any]]) -> dict[str, float | None] |
         low = MoexClient._pick_float(row, ("low", "LOW"), positive=True)
         if begin is None or close is None:
             continue
-        points.append((begin, close, high or close, low or close))
+        points.append(
+            (
+                begin,
+                close * price_factor,
+                (high or close) * price_factor,
+                (low or close) * price_factor,
+            )
+        )
 
     if len(points) < 2:
         return None
@@ -366,3 +485,12 @@ def _return_vs(
     if base <= 0:
         return None
     return (last_close / base - 1.0) * 100.0
+
+
+def _ssl_context(ca_bundle: str | None) -> ssl.SSLContext:
+    if ca_bundle:
+        try:
+            return ssl.create_default_context(cafile=ca_bundle)
+        except OSError as exc:
+            raise MoexError(f"MOEX_CA_BUNDLE: {exc}") from exc
+    return ssl.create_default_context()

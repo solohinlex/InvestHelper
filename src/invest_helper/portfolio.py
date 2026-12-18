@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from invest_helper.fsutil import write_text_atomic
 from invest_helper.models import Portfolio, Position
 
 
@@ -41,6 +42,21 @@ def replace_holdings(path: Path, *, cash: float, positions: list[Position]) -> N
     boards = _existing_boards(data.get("positions"))
     data["cash"] = cash
     data["positions"] = [_position_row(position, boards) for position in positions]
+    _dump_raw(path, data)
+
+
+def update_macro(
+    path: Path,
+    *,
+    key_rate: dict[str, object] | None = None,
+    inflation: dict[str, object] | None = None,
+) -> None:
+    """Replace only key_rate and/or inflation, keeping everything else."""
+    data = _load_raw(path)
+    if key_rate is not None:
+        data["key_rate"] = key_rate
+    if inflation is not None:
+        data["inflation"] = inflation
     _dump_raw(path, data)
 
 
@@ -81,7 +97,7 @@ def _dump_raw(path: Path, data: dict[str, Any]) -> None:
         raise ValueError(
             f"Unsupported portfolio format '{suffix}'. Use .yaml, .yml, or .json"
         )
-    path.write_text(text, encoding="utf-8")
+    write_text_atomic(path, text)
 
 
 def _existing_boards(positions: object) -> dict[str, str]:

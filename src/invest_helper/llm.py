@@ -11,12 +11,23 @@ from invest_helper.models import PortfolioSnapshot
 from invest_helper.prompts import load_system_prompt
 
 
-def build_user_message(user_prompt: str, snapshot: PortfolioSnapshot) -> str:
+def build_user_message(
+    user_prompt: str,
+    snapshot: PortfolioSnapshot,
+    template_instruction: str | None = None,
+    extra_context: str | None = None,
+) -> str:
     snapshot_json = snapshot.model_dump_json(indent=2)
-    return (
-        f"Запрос пользователя:\n{user_prompt.strip()}\n\n"
-        f"Снимок портфеля (JSON, источник котировок — MOEX ISS):\n```json\n{snapshot_json}\n```"
+    parts = [f"Запрос пользователя:\n{user_prompt.strip()}"]
+    if template_instruction:
+        parts.append(f"Инструкция по формату этого запуска:\n{template_instruction}")
+    if extra_context:
+        parts.append(f"Контекст прошлого отчёта:\n{extra_context}")
+    parts.append(
+        "Снимок портфеля (JSON, источник котировок — MOEX ISS):\n"
+        f"```json\n{snapshot_json}\n```"
     )
+    return "\n\n".join(parts)
 
 
 def generate_recommendations(
@@ -24,6 +35,8 @@ def generate_recommendations(
     user_prompt: str,
     snapshot: PortfolioSnapshot,
     system_prompt_path: Path | str | None = None,
+    template_instruction: str | None = None,
+    extra_context: str | None = None,
 ) -> str:
     if not settings.llm_configured():
         raise RuntimeError(
@@ -44,7 +57,15 @@ def generate_recommendations(
         model=settings.openai_model,
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": build_user_message(user_prompt, snapshot)},
+            {
+                "role": "user",
+                "content": build_user_message(
+                    user_prompt,
+                    snapshot,
+                    template_instruction=template_instruction,
+                    extra_context=extra_context,
+                ),
+            },
         ],
         temperature=0.3,
     )

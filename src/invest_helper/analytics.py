@@ -5,6 +5,7 @@ from __future__ import annotations
 from invest_helper.models import (
     Allocation,
     ClassSnapshot,
+    Inflation,
     KeyRate,
     Portfolio,
     PortfolioSnapshot,
@@ -24,6 +25,7 @@ def build_snapshot(
     positions_value = 0.0
     total_cost = 0.0
     value_by_ticker: dict[str, float] = {}
+    inflation_percent = portfolio.inflation.percent if portfolio.inflation else None
 
     for position in portfolio.positions:
         quote = quotes.get(position.ticker)
@@ -75,6 +77,14 @@ def build_snapshot(
                 list_level=quote.list_level,
                 trading_status=quote.trading_status,
                 update_time=quote.update_time,
+                face_value=quote.face_value,
+                price_pct=quote.price_pct,
+                yield_pct=quote.yield_pct,
+                real_yield_pct=_real_yield(quote.yield_pct, inflation_percent),
+                duration_days=quote.duration_days,
+                mat_date=quote.mat_date,
+                coupon_percent=quote.coupon_percent,
+                accrued_int=quote.accrued_int,
                 return_1w_pct=quote.return_1w_pct,
                 return_1m_pct=quote.return_1m_pct,
                 return_3m_pct=quote.return_3m_pct,
@@ -124,7 +134,14 @@ def build_snapshot(
         unmapped=unmapped,
         missing_quotes=list(missing_quotes or []),
         key_rate=portfolio.key_rate,
+        inflation=portfolio.inflation,
     )
+
+
+def _real_yield(ytm_pct: float | None, inflation_pct: float | None) -> float | None:
+    if ytm_pct is None or inflation_pct is None:
+        return None
+    return ((1.0 + ytm_pct / 100.0) / (1.0 + inflation_pct / 100.0) - 1.0) * 100.0
 
 
 def _range_pos(last: float | None, low: float | None, high: float | None) -> float | None:
@@ -249,6 +266,18 @@ def _format_key_rate(rate: KeyRate | None) -> str:
     return line
 
 
+def _format_inflation(rate: Inflation | None) -> str:
+    if rate is None or rate.percent is None:
+        return "- Инфляция: не задана"
+    parts: list[str] = []
+    if rate.measured_on:
+        parts.append(rate.measured_on)
+    parts.append(f"{rate.percent:g}%")
+    if rate.source:
+        parts.append(rate.source)
+    return "- Инфляция: " + ", ".join(parts)
+
+
 def _fmt_num(value: float | None, spec: str = ",.2f", *, signed: bool = False) -> str:
     if value is None:
         return "—"
@@ -272,6 +301,7 @@ def format_snapshot_markdown(snapshot: PortfolioSnapshot) -> str:
             else ""
         ),
         _format_key_rate(snapshot.key_rate),
+        _format_inflation(snapshot.inflation),
         "",
         "## Позиции",
         "",
@@ -320,6 +350,50 @@ def format_snapshot_markdown(snapshot: PortfolioSnapshot) -> str:
             f"| {_fmt_num(p.low_52w, ',.4f')} | {_fmt_num(p.high_52w, ',.4f')} "
             f"| {_fmt_num(p.range_52w_pos_pct)} |"
         )
+
+    bonds = [
+        position
+        for position in snapshot.positions
+        if position.face_value is not None or position.yield_pct is not None
+    ]
+    if bonds:
+        inflation_percent = snapshot.inflation.percent if snapshot.inflation else None
+        lines.extend(
+            [
+                "",
+                "## Облигации",
+                "",
+                "YTM — доходность к погашению MOEX, не купон. "
+                "Реальная YTM = (1 + YTM) / (1 + инфляция) − 1. "
+                "НКД — накопленный купонный доход на бумагу; "
+                "в стоимость позиции не входит.",
+                "",
+                "| Тикер | Погашение | Купон % | YTM % | Инфляция % | "
+                "Реальная YTM % | Дюрация, лет | НКД ₽ | Номинал ₽ | Цена % |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for position in bonds:
+            duration_years = (
+                position.duration_days / 365.25
+                if position.duration_days is not None
+                else None
+            )
+            lines.append(
+                f"| {position.ticker} | {position.mat_date or '—'} "
+                f"| {_fmt_num(position.coupon_percent, '.2f')} "
+                f"| {_fmt_num(position.yield_pct, '.2f')} "
+                f"| {_fmt_num(inflation_percent, '.2f')} "
+                f"| {_fmt_num(position.real_yield_pct, '.2f', signed=True)} "
+                f"| {_fmt_num(duration_years, '.1f')} "
+                f"| {_fmt_num(position.accrued_int, ',.2f')} "
+                f"| {_fmt_num(position.face_value, ',.0f')} "
+                f"| {_fmt_num(position.price_pct, '.2f')} |"
+            )
+        if inflation_percent is None:
+            lines.extend(
+                ["", "_Инфляция не задана — реальная YTM не рассчитана._"]
+            )
 
     lines.extend(["", "## Концентрация (топ)", ""])
     for ticker, weight in snapshot.top_concentration:
@@ -421,6 +495,10 @@ def format_snapshot_markdown(snapshot: PortfolioSnapshot) -> str:
             "проще выйти; это не сигнал сделки.",
             "- **Капит.** — оценка стоимости всей компании (капитализация выпуска). "
             "У БПИФ часто пусто — так и должно быть.",
+            "- **Облигации** — Last и стоимость уже в рублях за бумагу: "
+            "цена MOEX в процентах от номинала пересчитана по FACEVALUE.",
+            "- **YTM и купон** — разные вещи: YTM учитывает цену покупки и погашение. "
+            "**Реальная YTM** — сверх инфляции; если инфляция не задана, она пустая.",
             "- Пустые 3м/1г у фондов — мало истории на бирже, не ошибка.",
             "- В снимке нет МСФО, прибыли, долга, дивидендов и новостей.",
         ]

@@ -72,11 +72,6 @@ def resolve_prompt_files(path: Path | str | None = None) -> list[Path]:
     )
 
 
-def resolve_system_prompt_path(path: Path | str | None = None) -> Path:
-    """Return the first resolved prompt file (kept for callers that need a path)."""
-    return resolve_prompt_files(path)[0]
-
-
 def format_prompt_files(files: list[Path]) -> str:
     parts: list[str] = []
     cwd = Path.cwd()
